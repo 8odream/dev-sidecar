@@ -1,62 +1,32 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import DevSidecar from '@blue-frontier/dev-sidecar'
 import AdmZip from 'adm-zip'
 import electron from '../../electron.js'
-const { ipcMain } = electron
+const { ipcMain, net, session } = electron
 import electronUpdater from 'electron-updater'
 const { autoUpdater } = electronUpdater
-import request from 'request'
-import progress from 'request-progress'
 import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const pkg = require('../../../package.json')
 import appPathUtil from '../../utils/util.apppath.js'
 import log from '../../utils/util.log.gui.js'
 import { isNewVersion } from '@blue-frontier/dev-sidecar/src/utils/util.version.js'
+import sudoPrompt from '@vscode/sudo-prompt'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const isMac = process.platform === 'darwin'
 const isLinux = process.platform === 'linux'
+const isWindows = process.platform === 'win32'
 
 const curVersion = pkg.version
 const isCurrentPreRelease = curVersion.includes('-')
 
-let cachedRootCaCert = null
-/**
- * 更新检查/下载会走本地 MITM 代理，需要信任 dev-sidecar 自己的根证书；
- * 同时也保留 Node 内置根证书，保证直连 GitHub 时也能正常校验。
- */
-function getTrustedCaList () {
-  const caList = [...tls.rootCertificates]
-  if (cachedRootCaCert != null) {
-    if (cachedRootCaCert !== false) {
-      caList.push(cachedRootCaCert)
-    }
-    return caList
-  }
-
-  try {
-    const certPath = DevSidecar.api?.config?.get()?.server?.setting?.rootCaFile?.certPath
-    if (certPath && fs.existsSync(certPath)) {
-      cachedRootCaCert = fs.readFileSync(certPath, 'utf8')
-      caList.push(cachedRootCaCert)
-    } else {
-      cachedRootCaCert = false
-    }
-  } catch (e) {
-    log.warn('读取 dev-sidecar 根证书失败:', e)
-    cachedRootCaCert = false
-  }
-  return caList
-}
-
 /**
  * 获取当前平台/架构对应的资源命名。
- * - partArch: 增量包命名用（win-x64 / win-arm64 / win-ia32）
- * - fullArch: 完整安装包命名用（windows-x86_64 / windows-arm64 / linux-armv7l 等）
+ * - partArch: 增量包命名用（<platform>-<arch>，如 win-x64 / mac-arm64 / linux-armv7l）
+ * - fullArch: 完整安装包命名用（windows-x86_64 / macos-arm64 / linux-armv7l 等）
  */
 function safeHostname (uri) {
   try {
@@ -66,12 +36,63 @@ function safeHostname (uri) {
   }
 }
 
-function updateProxyUrl () {
-  return process.env.HTTPS_PROXY
+function getLocalProxyUrl () {
+  const config = DevSidecar.api.config.get()
+  const server = config.server || {}
+  if (!server.port) {
+    return null
+  }
+  const host = !server.host || server.host === '0.0.0.0' ? '127.0.0.1' : server.host
+  // eslint-disable-next-line @microsoft/sdl/no-insecure-url -- 本地代理只监听回环地址，不能使用 https
+  return `http://${host}:${server.port}`
+}
+
+function normalizeProxyUrl (url) {
+  return String(url || '').trim().replace(/\/+$/, '').toLowerCase()
+}
+
+/**
+ * 解析更新请求使用的代理。
+ *
+ * - DS 代理已开启：使用它实际的 host/port，不硬编码端口；
+ * - DS 代理未开启：允许用户自己设置的外部代理（环境变量），否则直接返回错误；
+ * - 环境变量指向的正是 DS 自己的代理地址、但代理未开启时，说明这是残留配置，按“代理未开启”处理；
+ * - 任何情况下都不在代理不可用时尝试直连，避免在受限网络里得到误导性的“检查更新失败”。
+ *
+ * @returns {{ url: string|null, error?: string }}
+ */
+function resolveUpdateProxy () {
+  const serverEnabled = DevSidecar.api.status.get().server?.enabled === true
+  const localUrl = getLocalProxyUrl()
+
+  if (serverEnabled) {
+    if (localUrl) {
+      return { url: localUrl }
+    }
+    return { url: null, error: '代理未开启：未取到代理端口，请先在首页开启加速服务后再检查更新' }
+  }
+
+  const envProxy = process.env.HTTPS_PROXY
     || process.env.https_proxy
     || process.env.HTTP_PROXY
     || process.env.http_proxy
-    || 'http://127.0.0.1:31181'
+  if (envProxy) {
+    // 核心在开启系统代理时会把自己的地址写入环境变量；代理关闭后这些变量可能仍然存在，
+    // 不能把它们当成“用户自己的外部代理”去重试。
+    if (localUrl && normalizeProxyUrl(envProxy) === normalizeProxyUrl(localUrl)) {
+      return { url: null, error: '代理未开启，请先在首页开启加速服务后再检查更新' }
+    }
+    return { url: envProxy }
+  }
+
+  return { url: null, error: '代理未开启，请先在首页开启加速服务后再检查更新' }
+}
+
+// Electron 的 proxyRules 期望 `http=host:port;https=host:port`，直接传
+// `http://host:port` 会被当成无效规则，net.request 回退直连（GitHub 下载因此 60 秒无数据）。
+function toProxyRules (url) {
+  const hostPort = String(url || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+  return `http=${hostPort};https=${hostPort}`
 }
 
 function getPlatformAssetInfo () {
@@ -85,8 +106,8 @@ function getPlatformAssetInfo () {
     partArch = 'arm64'
     fullArch = 'arm64'
   } else if (arch === 'arm') {
-    // 无 arm 增量包：不要回退到 x64 增量包，否则可能把不兼容补丁装到 ARM 安装上
-    partArch = null
+    // Linux armv7l：CI 已产出 update-linux-armv7l 增量包
+    partArch = 'armv7l'
     fullArch = 'armv7l'
   } else {
     partArch = 'x64'
@@ -94,7 +115,7 @@ function getPlatformAssetInfo () {
   }
 
   if (isMac) {
-    return { platform: 'macos', partPlatform: 'mac', partArch, fullArch }
+    return { platform: 'macos', partPlatform: 'mac', partArch, fullArch: arch === 'arm64' ? 'arm64' : 'x64' }
   }
   if (isLinux) {
     return { platform: 'linux', partPlatform: 'linux', partArch, fullArch }
@@ -126,40 +147,161 @@ function getUpdateDownloadDir (app) {
 
 function downloadFile (uri, filePath, onProgress, onSuccess, onError) {
   log.info('download url', uri)
-  const writeStream = fs.createWriteStream(filePath)
+  const proxy = resolveUpdateProxy()
+  if (proxy.error) {
+    log.warn('跳过下载升级包：', proxy.error)
+    onError(new Error(proxy.error))
+    return
+  }
+  const tempPath = `${filePath}.download`
+  try {
+    fs.rmSync(tempPath, { force: true })
+  } catch (e) {
+    onError(e)
+    return
+  }
+  const writeStream = fs.createWriteStream(tempPath)
   let settled = false
+  let currentRequest = null
+  let idleTimer = null
+
   const fail = (err) => {
     if (settled) {
       return
     }
     settled = true
+    if (idleTimer) {
+      clearTimeout(idleTimer)
+    }
+    try {
+      currentRequest?.abort()
+    } catch {
+      // ignore
+    }
     writeStream.destroy()
+    try {
+      fs.rmSync(tempPath, { force: true })
+    } catch (cleanupError) {
+      log.warn('清理失败的升级包失败:', cleanupError)
+    }
     log.error('下载升级包失败:', err)
     onError(err)
   }
-  progress(request(uri, {
-    ca: getTrustedCaList(),
-    proxy: updateProxyUrl(),
-  }), {
-    // throttle: 2000,                    // Throttle the progress event to 2000ms, defaults to 1000ms
-    // delay: 1000,                       // Only start to emit after 1000ms delay, defaults to 0ms
-    // lengthHeader: 'x-transfer-length'  // Length header to use, defaults to content-length
-  })
-    .on('progress', (state) => {
-      onProgress(state.percent * 100)
-      log.log('progress', state.percent)
-    })
-    .on('error', fail)
-    .pipe(writeStream)
-    .on('error', fail)
-    .on('finish', () => {
-      // 必须等写流 flush 完成，避免文件未落盘就通知安装
-      if (settled) {
-        return
+
+  const armIdleTimer = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer)
+    }
+    idleTimer = setTimeout(() => fail(new Error('下载升级包超时（60 秒无数据）')), 60000)
+  }
+
+  const finish = () => {
+    if (settled) {
+      return
+    }
+    try {
+      fs.rmSync(filePath, { force: true })
+      fs.renameSync(tempPath, filePath)
+    } catch (e) {
+      fail(e)
+      return
+    }
+    settled = true
+    if (idleTimer) {
+      clearTimeout(idleTimer)
+    }
+    onSuccess(filePath)
+  }
+
+  writeStream.on('error', fail)
+  writeStream.on('finish', finish)
+
+  // 用 Electron 的网络栈下载：GitHub 资产会 302 到 release-assets.githubusercontent.com，
+  // request 库经本地代理跟随这种跨域重定向时会挂起（2.3.3 之前自动更新卡 0 字节的原因）。
+  ;(async () => {
+    try {
+      const ses = session.fromPartition('update-download')
+      if (proxy.url) {
+        await ses.setProxy({ proxyRules: toProxyRules(proxy.url) })
       }
-      settled = true
-      onSuccess(filePath)
-    })
+      const req = net.request({ url: uri, session: ses, redirect: 'follow' })
+      currentRequest = req
+      armIdleTimer()
+      req.on('response', (response) => {
+        if (settled) {
+          return
+        }
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          const hint = response.statusCode === 404 ? '（发布未公开或资产不存在）' : ''
+          fail(new Error(`下载升级包失败，HTTP status: ${response.statusCode}${hint}`))
+          return
+        }
+        const total = Number(response.headers['content-length'] || 0)
+        let received = 0
+        response.on('data', (chunk) => {
+          if (settled) {
+            return
+          }
+          armIdleTimer()
+          received += chunk.length
+          writeStream.write(chunk)
+          if (total > 0) {
+            onProgress(Math.min(100, received / total * 100))
+          }
+        })
+        response.on('end', () => {
+          if (!settled) {
+            writeStream.end()
+          }
+        })
+        response.on('aborted', () => fail(new Error('下载连接中断')))
+        response.on('error', fail)
+      })
+      req.on('error', fail)
+      req.end()
+    } catch (e) {
+      fail(e)
+    }
+  })()
+}
+
+/**
+ * 用 Electron 网络栈拉取 releases 列表，避免 request 库经代理解析响应时抛 Parse Error
+ */
+function fetchReleasesViaNet (proxy, curVersion, url) {
+  let abort = () => {}
+  const promise = new Promise((resolve, reject) => {
+    ;(async () => {
+      try {
+        const ses = session.fromPartition('update-check')
+        if (proxy.url) {
+          await ses.setProxy({ proxyRules: toProxyRules(proxy.url) })
+        }
+        const req = net.request({ url, session: ses, redirect: 'follow' })
+        abort = () => {
+          try {
+            req.abort()
+          } catch {
+            // 请求已结束时忽略
+          }
+        }
+        req.setHeader('User-Agent', `DS/${curVersion}`)
+        let body = ''
+        req.on('response', (res) => {
+          res.on('data', (chunk) => {
+            body += chunk.toString('utf8')
+          })
+          res.on('end', () => resolve({ statusCode: res.statusCode, body }))
+          res.on('error', reject)
+        })
+        req.on('error', reject)
+        req.end()
+      } catch (e) {
+        reject(e)
+      }
+    })()
+  })
+  return { promise, abort: () => abort() }
 }
 
 /**
@@ -199,17 +341,54 @@ function updateHandle (app, api, win, beforeQuit, quit, log) {
   let partPackagePath = null
 
   // 检查更新
-  const releasesApiUrl = 'https://api.github.com/repos/docmirror/dev-sidecar/releases'
+  // 只取最近 10 个版本：全量 releases 有 900KB 左右，列表足够判断最新版，且能显著缩短检查时间
+  const releasesApiUrl = 'https://api.github.com/repos/docmirror/dev-sidecar/releases?per_page=10'
   async function checkForUpdatesFromGitHub () {
-    request(releasesApiUrl, {
-      headers: { 'User-Agent': `DS/${curVersion}`, 'Server-Name': 'baidu.com' },
-      ca: getTrustedCaList(),
-      proxy: updateProxyUrl(),
-    }, (error, response, body) => {
+    const proxy = resolveUpdateProxy()
+    if (proxy.error) {
+      log.warn('跳过检查更新：', proxy.error)
+      win.webContents.send('update', { key: 'error', action: 'checkForUpdate', error: proxy.error })
+      return
+    }
+
+    // request 自带的 timeout 只覆盖建连后的 socket 空闲，代理 CONNECT 阶段卡住时不会触发，
+    // 所以这里再加一个看门狗主动 abort，避免界面一直停在“检查更新中”。
+    let timedOut = false
+    let requestHandle
+    const timer = setTimeout(() => {
+      timedOut = true
+      log.warn('检查更新超时（15 秒），已中止请求')
+      try {
+        requestHandle?.abort()
+      } catch {
+        // 已经结束的请求无需处理
+      }
+      win.webContents.send('update', { key: 'error', action: 'checkForUpdate', error: '检查更新超时（15 秒），请检查网络或系统代理后重试' })
+    }, 15000)
+
+    const onResponse = (error, response, body) => {
+      if (timedOut) {
+        return
+      }
+      clearTimeout(timer)
       try {
         if (error) {
           log.error('检查更新失败:', error)
-          const errorMsg = `检查更新失败：${error}`
+          const isTimeout = error.code === 'ETIMEDOUT' || /timeout/i.test(String(error.message || ''))
+          const proxyUnavailable = /ECONNREFUSED|tunneling socket could not be established|ECONNRESET/i.test(String(error.message || ''))
+            || error.code === 'ECONNREFUSED'
+          // 代理/MITM 返回了非 HTTP 数据时，Node 的 HTTP 解析器会抛 Parse Error
+          const parseError = /Parse Error|HPE_INVALID|invalid response/i.test(String(error.message || ''))
+          let errorMsg
+          if (proxyUnavailable) {
+            errorMsg = '代理未开启或未就绪，请先在首页开启加速服务后重试'
+          } else if (parseError) {
+            errorMsg = '检查更新失败：代理返回了异常响应，请关闭再重新开启加速服务后重试'
+          } else if (isTimeout) {
+            errorMsg = '检查更新超时（15 秒），请检查网络或系统代理后重试'
+          } else {
+            errorMsg = `检查更新失败：${error}`
+          }
           win.webContents.send('update', { key: 'error', action: 'checkForUpdate', error: errorMsg })
           return
         }
@@ -236,7 +415,11 @@ function updateHandle (app, api, win, beforeQuit, quit, log) {
             return
           }
 
-          log.debug('github api返回的release数据：', JSON.stringify(data, null, '\t'))
+          // 序列化近 1MB 的 JSON 只为调试日志，非 debug 级别时不做
+          const debugEnabled = typeof log.isLevelEnabled === 'function' ? log.isLevelEnabled('debug') : true
+          if (debugEnabled) {
+            log.debug('github api返回的release数据：', JSON.stringify(data, null, '\t'))
+          }
 
           // 检查更新
           for (let i = 0; i < data.length; i++) {
@@ -278,7 +461,9 @@ function updateHandle (app, api, win, beforeQuit, quit, log) {
               }
 
               // 查找当前平台+架构对应的完整安装包
-              const fullPrefix = `DevSidecar-${onlineVersion}-${assetInfo.platform}-${assetInfo.fullArch}.`
+              const fullPrefix = assetInfo.platform === 'macos'
+                ? `DevSidecar-${onlineVersion}-${assetInfo.fullArch}.`
+                : `DevSidecar-${onlineVersion}-${assetInfo.platform}-${assetInfo.fullArch}.`
               const fullSuffix = assetInfo.platform === 'windows' ? '.exe' : assetInfo.platform === 'macos' ? '.dmg' : '.AppImage'
               const fullAsset = versionData.assets.find(a => a.name && a.name.startsWith(fullPrefix) && a.name.endsWith(fullSuffix))
               const fullPackage = fullAsset ? fullAsset.browser_download_url : null
@@ -318,6 +503,19 @@ function updateHandle (app, api, win, beforeQuit, quit, log) {
             bodyObj = null
           }
 
+          // GitHub 未登录请求按出口 IP 限流（每小时 60 次），命中时直接给出可读提示
+          if (response.statusCode === 403 || response.statusCode === 429) {
+            const limited = bodyObj && typeof bodyObj.message === 'string' && /rate limit/i.test(bodyObj.message)
+            win.webContents.send('update', {
+              key: 'error',
+              action: 'checkForUpdate',
+              error: limited
+                ? '检查更新失败：GitHub API 请求频率超限，请稍后再试'
+                : `检查更新失败：GitHub 拒绝了请求（HTTP ${response.statusCode}）`,
+            })
+            return
+          }
+
           let detail = bodyObj && bodyObj.message ? bodyObj.message : ''
           if (!detail) {
             // 尝试从 DS 的 HTML 错误页面提取错误描述
@@ -342,6 +540,22 @@ function updateHandle (app, api, win, beforeQuit, quit, log) {
         log.error('检查更新失败:', e)
         win.webContents.send('update', { key: 'error', action: 'checkForUpdate', error: `检查更新失败:${e.message}` })
       }
+    }
+
+    const task = fetchReleasesViaNet(proxy, curVersion, releasesApiUrl)
+    requestHandle = { abort: task.abort }
+    task.promise.then(({ statusCode, body }) => {
+      if (timedOut) {
+        return
+      }
+      clearTimeout(timer)
+      onResponse(null, { statusCode }, body)
+    }).catch((e) => {
+      if (timedOut) {
+        return
+      }
+      clearTimeout(timer)
+      onResponse(e)
     })
   }
 
@@ -414,6 +628,17 @@ function updateHandle (app, api, win, beforeQuit, quit, log) {
 
     log.info('开始解压缩，安装升级包:', partPackagePath, target)
 
+    if (!canWrite(target)) {
+      if (isWindows) {
+        // Windows 安装在 Program Files 时普通权限写不进 resources，请求 UAC 后由提权进程解压
+        await updatePartElevated(app, partPackagePath, target)
+        return
+      }
+      log.warn('安装目录不可写，改用完整安装包')
+      downloadFull(app, value)
+      return
+    }
+
     try {
       await beforeQuit()
       app.relaunch()
@@ -423,6 +648,54 @@ function updateHandle (app, api, win, beforeQuit, quit, log) {
       log.info('安装完成，重启app')
     } finally {
       app.exit(0)
+    }
+  }
+
+  function canWrite (dir) {
+    try {
+      fs.accessSync(dir, fs.constants.W_OK)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * 提权解压增量包：UAC 授权后由 PowerShell 结束当前进程、覆盖 resources、再重启应用。
+   * 用户取消 UAC 时当前进程仍在，发送错误提示，由用户决定稍后重试。
+   */
+  async function updatePartElevated (app, partPackagePath, target) {
+    const scriptPath = path.join(path.dirname(partPackagePath), 'apply-update.ps1')
+    const quote = p => String(p).replaceAll("'", "''")
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      // 连同 mitmproxy 子进程一起结束，避免占用 resources 里的文件
+      `taskkill /PID ${process.pid} /T /F | Out-Null`,
+      'Start-Sleep -Milliseconds 800',
+      `Expand-Archive -LiteralPath '${quote(partPackagePath)}' -DestinationPath '${quote(target)}' -Force`,
+      `Start-Process -FilePath '${quote(app.getPath('exe'))}'`,
+    ].join('\r\n')
+    fs.writeFileSync(scriptPath, script, 'utf8')
+
+    const command = `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${scriptPath}"`
+    log.info('安装目录不可写，请求管理员权限解压增量包:', scriptPath)
+    try {
+      await new Promise((resolve, reject) => {
+        sudoPrompt.exec(command, { name: 'devsidecar' }, (error) => {
+          if (error) {
+            reject(error)
+          } else {
+            resolve()
+          }
+        })
+      })
+    } catch (e) {
+      log.warn('请求管理员权限失败:', e)
+      sendUpdateMessage({
+        key: 'error',
+        value: e,
+        error: `安装目录需要管理员权限，已取消增量更新：${e.message || e}`,
+      })
     }
   }
 

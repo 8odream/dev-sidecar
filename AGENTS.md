@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ### Dependency Management
-- Always use `pnpm install` (not `npm install`) from the repository root. The project uses pnpm workspaces with `shamefully-hoist=true`.
+- Always use `pnpm install` (not `npm install`) from the repository root. 项目是 pnpm workspace；`pnpm-workspace.yaml` 设了 `nodeLinker: hoisted`（pnpm 12 已不读 `.npmrc` 的 `node-linker`），本地与 CI 统一用平铺布局。若 `node_modules/.modules.yaml` 还记着旧布局，先执行一次 `pnpm install --node-linker hoisted` 强制重排。
 - If `pnpm install` reports conflicts, update the relevant `package.json` entries to compatible versions and re-run.
 
 ### Linting
@@ -22,7 +22,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### GUI Development (from `packages/gui/`)
 - `npm run electron` — launch the Electron app in dev mode (starts Vue dev server + Electron)
 - `npm run serve` — run only the Vue dev server (port 8080)
-- `npm run electron:build` — production build (Vue build + electron-builder)
+- `npm run electron:build` — local developer build (injects `-dev.<workspace fingerprint>` and restores the package version)
+- `npm run electron:build:ci` — production/CI build (Vue build + electron-builder)
 - `npm run lint` — lint GUI code only
 - For debugging: run `npm run electron` and open DevTools (`F12` or View → Toggle Developer Tools)
 
@@ -39,12 +40,17 @@ When work is finished and ready to commit, the AI assistant stages files, but th
 
 1. **Review first**: run `git status`, `git diff`, and `git log --oneline -10` (to match the repo's message style). Stage only intended files; never stage secrets, build artifacts, or unrelated changes.
 2. **Stage properly**: use `git add <files>` for new/modified files and `git rm <files>` for deletions (or `git add -u` to record filesystem deletions). Verify the staged set with `git status` before proceeding.
-3. **Do NOT run `git commit` yourself.** Instead, print the **full `git commit` command** and let the user execute it manually, e.g.:
+3. **默认由人类提交。** 把完整的 `git commit` 命令打印给用户执行，例如：
    ```
    git commit -m "fix(cli): 修复 xxx"
    ```
-4. **Commit message style**: follow the repo's convention — a `type(scope): subject` prefix (`fix(scope):`, `feat(scope):`, `chore:`, ...) with a Chinese summary; include a body of bullet points for non-trivial changes. Do not add signing flags (`--no-gpg-sign`, `--no-verify`) or commit/push on the user's behalf unless explicitly requested.
-5. **Push only when explicitly asked**, and only after the user has committed.
+   **例外（用户明确授权时）**：用户可以直接要求 AI 提交并推送。此时允许 AI 执行 `git commit --no-gpg-sign`，并在提交信息末尾附上共同作者署名：
+   ```
+   Co-authored-by: AI Agent <agent@ds-core.local>
+   ```
+   该方式视为本仓库允许的提交方式之一；未获得明确授权时仍按默认流程交给人类。
+4. **Commit message style**: follow the repo's convention — a `type(scope): subject` prefix (`fix(scope):`, `feat(scope):`, `chore:`, ...) with a Chinese summary; include a body of bullet points for non-trivial changes. 签名相关参数（`--no-gpg-sign`、`--no-verify`）只在用户明确授权 AI 提交时使用。
+5. **Push**: 默认只在用户明确要求时推送；用户授权 AI 提交时，可在提交后直接推送并验证远端 HEAD。
 
 ## Architecture
 
@@ -87,12 +93,17 @@ Kernel packages live in the **git submodule** `vendor/ds-core` (repo: Blue-Front
 - IPC bridge (`src/bridge/`): dynamic RPC — main process exposes a flat API list, renderer calls methods via `ipcRenderer.invoke('apiInvoke', [path, args])`. Core events (status, error, speed) flow main→renderer via `webContents.send`.
 - Pages: dashboard (index), accelerator server, system proxy, settings, help, plus per-plugin pages (free-eye, git, node, overwall, pip).
 
-**`packages/cli`** (`@docmirror/dev-sidecar-cli`) — Headless CLI launcher. Reads user config, calls `DevSidecar.api.startup()`.
+**CLI** — 已拆分为独立仓库 https://github.com/Blue-Frontier/ds-cli（`@blue-frontier/ds-cli`），通过 git submodule 引用本仓库的核心；本仓库只保留 GUI 及其依赖。
 
 **`packages/aur/`** — Arch Linux PKGBUILD (not a JS package). Kernel sources come from submodule `vendor/ds-core` via the `packages/core` / `packages/mitmproxy` symlinks.
 
 ### Key conventions
-- **Module systems**: `core`, `mitmproxy`, and `cli` use implicit CommonJS (`.js` files, no `"type": "module"`). `gui` uses ESM (`"type": "module"`). The root `package.json` declares `"type": "module"` but this only affects root-level scripts.
+- **Commit & push workflow**: AI may `git add`, prepare changes, and run verifications, but
+  **commits (and their signatures) are made by a human**; the AI then performs the `git push`
+  and verifies it landed. Never leave a commit pointing at an unpushed submodule commit:
+  push `vendor/ds-core` first, then bump the pointer, then confirm with a fresh
+  `git clone --recurse-submodules`.
+- **Module systems**: `core` and `mitmproxy` use implicit CommonJS (`.js` files, no `"type": "module"`). `gui` uses ESM (`"type": "module"`). The root `package.json` declares `"type": "module"` but this only affects root-level scripts.
 - **Shared JSON5 parser**: `@blue-frontier/mitmproxy/src/json` (in `packages/mitmproxy`) is used across all packages for JSON5 config parsing.
 - **Logging**: log4js-based; log files at `~/.dev-sidecar/logs/core.log`, `gui.log`, `server.log`. Logger factory at `packages/core/src/utils/util.logger.js`. Every category writes to file and, by default, also to stdout (`std` appender); set `DEV_SIDECAR_LOG_TO_CONSOLE=false` to keep logs file-only (CLI daemon sets this automatically).
 - **Status/event bus**: `core/src/event.js` (EventEmitter) and `core/src/status.js` (central status tree updated via events).

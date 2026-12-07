@@ -3,12 +3,30 @@ packages:
   - packages/*
   # exclude packages that are inside test directories
   - '!**/test/**'
-
-shamefullyHoist: true
+  # 构建辅助脚本（裸 import 的依赖声明在 _script/package.json，纳入 workspace 统一管理）
+  - _script
 
 # 不要恢复 overrides：cross-spawn / form-data 等会与 electron-builder 生产依赖解析冲突
 # （Production dependency not found），见历史 commit「移除 cross-spawn 覆盖以修复 Windows 打包失败」。
 # 安全版本需通过升级直接依赖（如 request）解决，而不是全局 override。
+
+# pnpm 12 默认开启供应链「最短发布年龄」检查（24 小时），新发布的包在冷却期内会让
+# `pnpm install` 直接失败。下面这些包属于两种必须豁免的情况：
+#   - electron：CVE 修复要求 42.11.16+，只能跟最新补丁版走；
+#   - caniuse-lite / electron-to-chromium：浏览器数据包，按天更新且不含可执行代码；
+#   - napi-postinstall：随依赖树被动升级的构建脚本辅助包。
+minimumReleaseAgeExclude:
+  - electron
+  - caniuse-lite
+  - electron-to-chromium
+  - napi-postinstall
+
+# 统一本地与 CI 的 node_modules 布局：pnpm 12 的隔离布局下，electron-builder
+# 与 pkg/*.cjs 打包钩子看到的依赖树和 CI 不同（未声明的传递依赖在本地解析不到）。
+# 注意 pnpm 12 已不读 .npmrc 里的 node-linker，只认这里的 nodeLinker。
+# 首次切换或 node_modules 里残留 .modules.yaml（hoistedLayout=false）时，
+# 需要执行一次 `pnpm install --node-linker hoisted` 强制重排。
+nodeLinker: hoisted
 
 supportedArchitectures:
   os:

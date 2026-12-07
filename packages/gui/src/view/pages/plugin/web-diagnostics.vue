@@ -162,9 +162,15 @@ export default {
           message="此页面仅收集本诊断会话的请求记录；不会把其他应用流量混入导出文件。"
         />
         <a-space>
-          <a-button @click="reload">刷新</a-button>
-          <a-button @click="clearLogs">清空日志</a-button>
-          <a-button type="primary" :disabled="logs.length === 0" @click="exportLogs">导出日志</a-button>
+          <a-button @click="reload">
+            刷新
+          </a-button>
+          <a-button @click="clearLogs">
+            清空日志
+          </a-button>
+          <a-button type="primary" :disabled="logs.length === 0" @click="exportLogs">
+            导出日志
+          </a-button>
         </a-space>
         <div class="web-frame-wrap">
           <webview

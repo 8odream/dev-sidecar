@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import DevSidecar from '@blue-frontier/dev-sidecar'
 import electron from './electron.js'
-const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, Tray } = electron
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, screen, Tray } = electron
 import fs from 'node:fs'
 import minimist from 'minimist'
 import backend from './bridge/backend.js'
@@ -12,6 +12,7 @@ import jsonApi from '@blue-frontier/mitmproxy/src/json.js'
 import log from './utils/util.log.gui.js'
 import { TRAY_PLUGINS, TRAY_ACTIONS } from './generated/tray-plugins.js'
 import { VERSION_3_FEATURE_ENABLED } from './version-3-feature.js'
+import feedback from './bridge/feedback/backend.js'
 
 log.info(`background.js start, platform is ${process.platform}`)
 
@@ -316,6 +317,18 @@ function setTray () {
 
     items.push(
       { type: 'separator' },
+      {
+        label: '反馈问题（打包日志）',
+        click: async () => {
+          try {
+            const ret = await feedback.report({})
+            const tail = `日志包：${ret.zipPath}\n\n请在打开的页面里把该文件拖入输入框上传。`
+            await dialog.showMessageBox({ type: 'info', title: '反馈材料已准备', message: '已打开 GitHub 反馈页面', detail: tail, buttons: ['确定'] })
+          } catch (e) {
+            dialog.showErrorBox('生成反馈材料失败', String(e && e.message ? e.message : e))
+          }
+        },
+      },
       { label: 'DevTools (F12)', click: switchDevTools },
       {
         label: '退出',
@@ -497,16 +510,29 @@ function loadAppIcon () {
 function createWindow (startHideWindow, autoQuitIfError = true) {
   // Create the browser window.
   const windowSize = DevSidecar.api.config.get().app.windowSize || {}
+  let workArea = { width: 1280, height: 900 }
+  try {
+    workArea = screen.getPrimaryDisplay().workAreaSize
+  } catch (e) {
+    log.warn('获取屏幕工作区失败，使用默认窗口尺寸:', e)
+  }
+  // 默认放大窗口，同时限制在屏幕工作区内，避免小屏上超出可见范围
+  const width = Math.max(960, Math.min(windowSize.width || 1200, workArea.width - 40))
+  const height = Math.max(640, Math.min(windowSize.height || 860, workArea.height - 40))
 
   try {
     win = new BrowserWindow({
-      width: windowSize.width || 900,
-      height: windowSize.height || 750,
+      width,
+      height,
+      minWidth: 960,
+      minHeight: 640,
+      center: true,
       title: 'DevSidecar',
       webPreferences: {
         enableRemoteModule: true,
         contextIsolation: false,
         nativeWindowOpen: true, // ADD THIS
+        // 网页诊断页用 <webview> 内嵌目标站点；未开启时 $refs 只是普通元素（没有 loadURL）
         webviewTag: true,
         // Use pluginOptions.nodeIntegration, leave this alone
         // See nklayman.github.io/vue-cli-plugin-electron-builder/guide/security.html#node-integration for more info
@@ -670,28 +696,41 @@ function hasShortcut (showHideShortcut) {
 
 function registerShowHideShortcut (showHideShortcut) {
   globalShortcut.unregisterAll()
-  if (hasShortcut(showHideShortcut)) {
-    try {
-      const registerSuccess = globalShortcut.register(DevSidecar.api.config.get().app.showHideShortcut, () => {
-        if (winIsHidden) {
-          showWin()
-        } else {
-          if (!win.isFocused()) {
-            win.focus() // 如果窗口打开着，但没有获取焦点，则获取焦点，而不是hide
-          } else {
-            hideWin('shortcut')
-          }
-        }
-      })
-
-      if (registerSuccess) {
-        log.info('注册快捷键成功:', DevSidecar.api.config.get().app.showHideShortcut)
-      } else {
-        log.error('注册快捷键失败:', DevSidecar.api.config.get().app.showHideShortcut)
-      }
-    } catch (e) {
-      log.error('注册快捷键异常:', DevSidecar.api.config.get().app.showHideShortcut, ', error:', e)
+  if (!hasShortcut(showHideShortcut)) {
+    return
+  }
+  const key = DevSidecar.api.config.get().app.showHideShortcut
+  try {
+    // 组合键已被系统或其它应用占用时（常见于 Linux/Wayland 的 GNOME），
+    // Electron 抢占该键会触发桌面弹「快捷键设置」对话框，每次开机自启都重复弹出
+    // （docmirror/dev-sidecar#701）。先探测占用情况，已占用则跳过注册。
+    if (globalShortcut.isRegistered(key)) {
+      log.warn('快捷键已被占用，跳过注册:', key)
+      return
     }
+    const registerSuccess = globalShortcut.register(key, () => {
+      if (winIsHidden) {
+        showWin()
+      } else {
+        if (!win.isFocused()) {
+          win.focus() // 如果窗口打开着，但没有获取焦点，则获取焦点，而不是hide
+        } else {
+          hideWin('shortcut')
+        }
+      }
+    })
+
+    if (registerSuccess) {
+      log.info('注册快捷键成功:', key)
+    } else {
+      // 注册仍失败：不依赖系统弹窗，改为向渲染进程发事件，由设置页提示用户
+      log.error('注册快捷键失败:', key)
+      if (win) {
+        win.webContents.send('shortcut.register-failed', key)
+      }
+    }
+  } catch (e) {
+    log.error('注册快捷键异常:', key, ', error:', e)
   }
 }
 

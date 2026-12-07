@@ -1,7 +1,10 @@
-import { h } from 'vue'
+import { h, reactive } from 'vue'
 
 function install (app, api) {
-  const updateParams = app.config.globalProperties.$global.update = { fromUser: false, autoDownload: false, progress: 0, checking: false, downloading: false, newVersion: false, isFullUpdate: true }
+  // 必须是响应式对象：界面上的「检查更新」按钮直接读 $global.update.checking，
+  // 普通对象的变化不会触发重渲染，会出现「后端 1 秒就检查完，按钮却一直转圈」。
+  const updateParams = reactive({ fromUser: false, autoDownload: false, progress: 0, checking: false, downloading: false, newVersion: false, isFullUpdate: true })
+  app.config.globalProperties.$global.update = updateParams
   api.ipc.on('update', (event, message) => {
     console.log('on message', event, message)
     handleUpdateMessage(message, app)
@@ -133,7 +136,7 @@ function install (app, api) {
   //   return !!(value.partMiniVersion && value.partMiniVersion < info.version)
   // }
 
-  async function downloadNewVersion (value) {
+  async function downloadNewVersion (value, mode) {
     let platform
     try {
       platform = await api.info.getSystemPlatform()
@@ -150,7 +153,8 @@ function install (app, api) {
       goManualUpdate(value)
       return
     }
-    if (value.partPackage) {
+    const preferFull = mode === 'full'
+    if (!preferFull && value.partPackage) {
       // 有增量更新 ZIP，走增量更新流程
       updateParams.downloading = true
       api.update.downloadPart(value)
@@ -168,7 +172,6 @@ function install (app, api) {
     if (updateParams.autoDownload !== false) {
       app.config.globalProperties.$message.info('发现新版本，正在下载中...')
       downloadNewVersion(value).catch((e) => {
-        // 下载入口兜底：异常可见，并复位状态，允许重试。
         updateParams.downloading = false
         updateParams.checking = false
         console.error('自动下载更新包失败:', e)
@@ -182,7 +185,7 @@ function install (app, api) {
     const okText = hasPartPackage ? '自动更新（实验性）' : hasFullPackage ? '自动下载安装包' : '手动下载'
     const okType = hasPartPackage ? 'danger' : hasFullPackage ? 'primary' : 'default'
 
-    app.config.globalProperties.$confirm({
+    const confirmModal = app.config.globalProperties.$confirm({
       title: `发现新版本：v${value.version}`,
       cancelText: '暂不升级',
       okText,
@@ -204,19 +207,40 @@ function install (app, api) {
           )
         }
         if (hasPartPackage) {
+          const downloadFullLink = () => {
+            confirmModal?.destroy()
+            downloadNewVersion(value, 'full').catch((e) => {
+              updateParams.downloading = false
+              app.config.globalProperties.$message.error(`自动下载失败：${(e && e.message) || e}，请手动到 GitHub Releases 下载`)
+            })
+          }
           children.push(
-            h('div', { style: { marginTop: '16px', padding: '10px', background: 'var(--warning-bg, #fff7e6)', borderRadius: '4px' } }, [
+            h('div', { style: { marginTop: '16px', padding: '10px 12px', background: 'rgba(250, 173, 20, 0.12)', border: '1px solid rgba(250, 173, 20, 0.6)', borderRadius: '4px' } }, [
               h('span', { style: { fontWeight: 'bold' } }, '更新方式说明：'),
               h('ul', { style: { marginTop: '6px', paddingLeft: '20px' } }, [
                 h('li', {}, [h('b', {}, '自动更新（实验性）'), ' — 下载增量包自动覆盖，重启即完成。仅 Windows/macOS 支持']),
-                h('li', {}, [h('b', {}, '自动下载安装包'), ' — 下载当前平台/架构对应的完整安装包']),
+                h('li', {}, [
+                  hasFullPackage ? h('a', { onClick: downloadFullLink }, '自动下载安装包') : h('b', {}, '自动下载安装包'),
+                  ' — 下载当前平台/架构对应的完整安装包',
+                ]),
               ]),
             ]),
           )
+          if (hasFullPackage) {
+            children.push(
+              h('div', { style: { marginTop: '8px' } }, [
+                h('a', { onClick: downloadFullLink }, '单独下载完整安装包'),
+                '（下载后手动打开安装）',
+              ]),
+            )
+          }
         }
         if (!hasPartPackage && hasFullPackage) {
           children.push(
-            h('div', { style: { marginTop: '12px', color: '#888' } }, `已自动识别当前平台/架构，将下载安装包：${value.fullPackageName || '对应完整安装包'}，下载完成后自动打开供你安装。`),
+            h('div', { style: { marginTop: '12px', color: '#888' } }, [
+              `已自动识别当前平台/架构，将下载安装包：${value.fullPackageName || '对应完整安装包'}，下载完成后自动打开供你安装。`,
+              h('a', { onClick: openGithubUrl, style: { marginLeft: '8px' } }, '手动下载'),
+            ]),
           )
         }
         if (!hasPartPackage && !hasFullPackage) {
@@ -229,7 +253,7 @@ function install (app, api) {
       onOk () {
         if (hasPartPackage || hasFullPackage) {
           downloadNewVersion(value).catch((e) => {
-            // 下载入口兜底：异常可见，并复位状态，允许重试。
+            // 下载入口兜底：任何异常都给出可见提示，避免"点了没反应"
             updateParams.downloading = false
             updateParams.checking = false
             console.error('自动下载更新包失败:', e)
@@ -251,39 +275,28 @@ function install (app, api) {
       cancelText: '暂不升级',
       okText: '立即升级',
       width: 700,
-      content: (_h) => {
-        if (value.releaseNotes) {
-          const notes = []
-          if (typeof value.releaseNotes === 'string') {
-            const releaseNotes = value.releaseNotes.replace(/\r\n/g, '\n')
-            return (
-              <div>
-                <div>
-                  发布公告：
-                  <a onClick={openGithubUrl}>https://github.com/docmirror/dev-sidecar/releases</a>
-                </div>
-                <hr />
-                <pre style="max-height:350px;font-family:auto">
-                  {releaseNotes}
-                </pre>
-              </div>
-            )
-          } else {
-            for (const note of value.releaseNotes) {
-              notes.push(<li>{note}</li>)
-            }
-            return (
-              <div>
-                <div>
-                  发布公告：
-                  <a onClick={openGithubUrl}>https://github.com/docmirror/dev-sidecar/releases</a>
-                </div>
-                <div>更新内容：</div>
-                <ol>{notes}</ol>
-              </div>
-            )
-          }
+      content: () => {
+        if (!value.releaseNotes) {
+          return null
         }
+        const children = [
+          h('div', {}, [
+            h('span', {}, '发布公告：'),
+            h('a', { onClick: openGithubUrl }, 'https://github.com/docmirror/dev-sidecar/releases'),
+          ]),
+          h('hr'),
+        ]
+        if (typeof value.releaseNotes === 'string') {
+          const releaseNotes = value.releaseNotes.replace(/\r\n/g, '\n')
+          children.push(h('pre', { style: { maxHeight: '350px', fontFamily: 'auto' } }, releaseNotes))
+        } else {
+          const notes = value.releaseNotes.map(note => h('li', {}, note))
+          children.push(
+            h('div', {}, '更新内容：'),
+            h('ol', {}, notes),
+          )
+        }
+        return h('div', {}, children)
       },
       onOk () {
         api.update.doUpdateNow()

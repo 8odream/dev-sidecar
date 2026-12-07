@@ -1,4 +1,6 @@
 import fs from 'node:fs'
+// 内核身份（构建期烘焙的提交 SHA），供底栏展示；内核 version 已废弃，不展示
+import { KERNEL_SHA_FULL, KERNEL_SHA_SHORT } from '../../generated/kernel-info.js'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import DevSidecar from '@blue-frontier/dev-sidecar'
@@ -9,18 +11,23 @@ import jsonApi from '@blue-frontier/mitmproxy/src/json.js'
 import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const pk = require('../../../package.json')
-import coreDefaultConfig from '@blue-frontier/dev-sidecar/src/config/index.js'
 import configLoader from '@blue-frontier/dev-sidecar/src/config/local-config-loader.js'
-import serviceGroup from '@blue-frontier/dev-sidecar/src/service-group.js'
+import loggerFactory from '@blue-frontier/dev-sidecar/src/utils/util.logger.js'
 import log from '../../utils/util.log.gui.js'
 import { diagnosticsApi as backendDiagnostics } from '../diagnostics/backend.js'
 import dateUtil from '@blue-frontier/dev-sidecar/src/utils/util.date.js'
+import coreConfig from '@blue-frontier/dev-sidecar/src/config/index.js'
+import serviceGroup from '@blue-frontier/dev-sidecar/src/service-group.js'
+import { installRootCa as installRootCaIntoStore, openFile } from './root-ca.js'
 
-const { defaultConfig, configFromFiles } = coreDefaultConfig
-
+const { defaultConfig: coreDefaultConfig } = coreConfig
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const mitmproxyPath = path.join(__dirname, '../mitmproxy.js')
-process.env.DS_EXTRA_PATH = path.join(app.getAppPath(), 'extra')
+// extra/ 在打包后位于 resources/extra（extraResources，asar 外）；开发时在项目根 extra/
+// 不能用 getAppPath()：打包后它是 app.asar，exe 在 asar 内无法执行
+process.env.DS_EXTRA_PATH = app.isPackaged
+  ? path.join(process.resourcesPath, 'extra')
+  : path.join(app.getAppPath(), 'extra')
 let currentWin
 
 const getDefaultConfigBasePath = function () {
@@ -62,7 +69,7 @@ const localApi = {
       const runtimeConfig = DevSidecar.api.config.get()
       const remoteConfig = lodash.get(runtimeConfig, 'app.remoteConfig') || {}
 
-      const internal = getMetaInfo(defaultConfig, 'internal')
+      const internal = getMetaInfo(coreDefaultConfig, 'internal')
       const user = getMetaInfo(configLoader.getUserConfig(), '')
       const sharedRemote = getMetaInfo(configLoader.getRemoteConfig(), '')
       const personalRemote = getMetaInfo(configLoader.getRemoteConfig('_personal'), '')
@@ -76,7 +83,10 @@ const localApi = {
       }
 
       return {
-        version: pk.version,
+        // 源码运行时由 electron-dev.mjs 注入 `<base>-dev.<指纹>`，仅用于展示
+        version: process.env.DEV_SIDECAR_DISPLAY_VERSION || pk.version,
+        // 内核身份只用提交 SHA（version 已废弃）
+        kernel: { sha: KERNEL_SHA_SHORT, shaFull: KERNEL_SHA_FULL },
         configProfiles: {
           internal,
           user,
@@ -102,7 +112,18 @@ const localApi = {
       return getDefaultConfigBasePath()
     },
     getLogDir () {
-      return configFromFiles.app.logFileSavePath || path.join(getDefaultConfigBasePath(), '/logs/')
+      return loggerFactory.getLogDir()
+    },
+    /** 迁移 2.2.0 → 3.0.0（migrations/v3.0.0）：密钥入 SecretStore，删明文 */
+    async securityMigrate () {
+      const migrate = require('@blue-frontier/dev-sidecar/src/utils/util.security-migrate')
+      return migrate.runMigration_to3_0_0()
+    },
+    /** 一键脱敏历史日志 */
+    async redactLogs () {
+      const dir = loggerFactory.getLogDir()
+      const { redactLogDir } = require('@blue-frontier/dev-sidecar/src/utils/util.redact-logs')
+      return redactLogDir(dir)
     },
     getSystemPlatform (throwIfUnknown = false) {
       return DevSidecar.api.shell.getSystemPlatform(throwIfUnknown)
@@ -172,6 +193,23 @@ const localApi = {
       emitConfigChanged()
       return result
     },
+    /**
+     * 下载远程配置。
+     *
+     * 下载失败是非致命的：本地已缓存的远程配置（或内置配置）仍然可用，代理不受影响。
+     * 因此这里不向上抛异常，而是返回 `{ ok: true, updated }` 或 `{ ok: false, error }`，
+     * 否则界面会弹出通用的「Api invoke error」提示——看起来像功能坏了，实际不影响使用。
+     * @returns {Promise<{ok: boolean, updated?: boolean, error?: string}>}
+     */
+    async downloadRemoteConfig () {
+      try {
+        const updated = await DevSidecar.api.config.downloadRemoteConfig()
+        return { ok: true, updated: updated === true }
+      } catch (e) {
+        log.error('下载远程配置失败（继续使用本地缓存/内置配置）:', e)
+        return { ok: false, error: e && e.message ? e.message : String(e) }
+      }
+    },
     update (partConfig) {
       const result = DevSidecar.api.config.update(partConfig)
       emitConfigChanged()
@@ -185,17 +223,9 @@ const localApi = {
     getRemoteConfigVersions (suffix = '') {
       return DevSidecar.api.config.getRemoteConfigVersions(suffix)
     },
-    /**
-     * 切换远程配置版本。
-     *
-     * 注意：动态 api 桥接（ipcMain apiInvoke → invoke）只向目标方法传一个参数，
-     * 因此这里必须收一个 options 对象，不能写成 (suffix, version) 两个位置参数，
-     * 否则 version 会永远丢失，表现为「选择版本后没有生效」。
-     */
+    // IPC passes one argument; unpack the renderer options for the kernel API.
     setRemoteConfigVersion (options = {}) {
-      const suffix = options?.suffix || ''
-      const version = options?.version || ''
-      const result = DevSidecar.api.config.setRemoteConfigVersion(suffix, version)
+      const result = DevSidecar.api.config.setRemoteConfigVersion(options?.suffix || '', options?.version || '')
       emitConfigChanged()
       return result
     },
@@ -311,7 +341,7 @@ const localApi = {
   },
   /**
    * 启动所有
-   * @returns {Promise<void>} 无
+   * @returns {Promise<void>}
    */
   startup () {
     return DevSidecar.api.startup({ mitmproxyPath, setting: localApi.setting.load() })
@@ -334,12 +364,41 @@ const localApi = {
   },
   shell: {
     /**
-     * 使用 Electron 主进程原生 API 打开文件（避免 cmd.exe start 权限问题）
+     * 使用 Electron 主进程原生 API 打开文件（避免 cmd.exe start 权限问题）。
+     * 返回 { ok, path, error }：openPath 失败时只给一句错误文本，调用方必须据此判断，
+     * 否则界面会在什么都没发生的情况下把证书标成「已安装」。
      */
     openPath (filePath) {
-      return shell.openPath(path.resolve(filePath))
+      const target = path.resolve(filePath)
+      return logOpenResult(openFile(target, p => shell.openPath(p)))
+    },
+    /**
+     * 把根证书装进「当前用户」的根存储（Windows）。
+     * 证书文件打不开时用它兜底，Windows 会弹一次安全警告由用户确认。
+     */
+    installRootCa ({ certPath }) {
+      const target = path.resolve(certPath)
+      return logInstallResult(installRootCaIntoStore(target, { openPath: p => shell.openPath(p) }))
     },
   },
+}
+
+async function logOpenResult (retPromise) {
+  const ret = await retPromise
+  if (!ret.ok) {
+    log.warn('打开文件失败:', ret.path, '-', ret.error)
+  }
+  return ret
+}
+
+async function logInstallResult (retPromise) {
+  const ret = await retPromise
+  if (ret.ok) {
+    log.info('已把根证书安装到当前用户的根存储:', ret.path)
+  } else {
+    log.warn('安装根证书失败:', ret.path, '-', ret.error, ret.detail ? `(${ret.detail.split('\n')[0]})` : '')
+  }
+  return ret
 }
 
 function _deepFindFunction (list, parent, parentKey) {
@@ -386,10 +445,14 @@ function invoke (api, param) {
 }
 
 async function doStart () {
-  // 开启自动下载远程配置
-  await DevSidecar.api.config.startAutoDownloadRemoteConfig()
+  // 远程配置异步下载：有更新时自动 reload 并通知界面，不阻塞四个开关/代理启动
+  DevSidecar.api.config.startAutoDownloadRemoteConfig({
+    onUpdated: () => {
+      emitConfigChanged()
+    },
+  })
   emitConfigChanged()
-  // 启动所有
+  // 启动所有（首页开关无需等待配置下载）
   localApi.startup()
 }
 
@@ -428,12 +491,10 @@ export default {
         win.webContents.send('traffic', event)
       }
     })
+
     DevSidecar.api.event.register('diagnostics', (event) => {
       const sessionId = event && event.sessionId
-      const entry = backendDiagnostics.record(sessionId, {
-        source: 'proxy',
-        ...event,
-      })
+      const entry = backendDiagnostics.record(sessionId, { source: 'proxy', ...event })
       if (win && entry) {
         win.webContents.send('diagnostics', entry)
       }

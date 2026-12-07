@@ -43,6 +43,9 @@ export default {
     themeConfig() {
       return getAntThemeConfig(this.theme === 'dark')
     },
+    updateState() {
+      return (this.$global && this.$global.update) || null
+    },
     isPreRelease () {
       const version = this.info && this.info.version
       return typeof version === 'string' && version.includes('-')
@@ -94,13 +97,9 @@ export default {
       let matched
 
       if (version != null) {
-        // 按版本号决定来源，不要求 id 一致：
-        // 用户 config.json 可能只覆盖了 id（internal），version 仍来自共享远程；
-        // 且 internal 与 shared 的 version 可能相同，必须按 个人 > 共享 > 内置 的优先级取来源。
         matched = layers.find(layer => layer.active && hasVersion(layer.meta.version)
           && String(layer.meta.version) === String(version))
       } else {
-        // 兜底：配置快照尚未合并出 metaInfo 时，取当前启用的最高优先级层。
         matched = layers.find(layer => layer.active && hasVersion(layer.meta.version))
         if (matched) {
           version = matched.meta.version
@@ -120,12 +119,6 @@ export default {
         source,
       }
     },
-    /**
-     * 共享远程版本选择器。
-     *
-     * 核心接口返回的列表首项是「最新版本」（当前生效的 live 配置），
-     * 后面是历史快照。这样即使升级前没有历史目录，也能在底栏看到当前版本号。
-     */
     sharedVersionSelector () {
       const profiles = this.info?.configProfiles || {}
       const shared = profiles.sharedRemote || {}
@@ -136,12 +129,6 @@ export default {
         placeholder: shared.url ? '暂无可用版本（远程配置未下载成功）' : '未配置共享远程地址',
       }
     },
-    /**
-     * 个人远程版本选择器。
-     *
-     * 个人远程是共享远程之上的增量配置，两者各自独立，因此不能因为启用了个人远程
-     * 就隐藏共享远程版本选择器。个人远程未下载成功时也保留选择器并给出提示。
-     */
     personalVersionSelector () {
       const profiles = this.info?.configProfiles || {}
       const personal = profiles.personalRemote || {}
@@ -373,6 +360,12 @@ export default {
   <a-config-provider :locale="locale" :theme="themeConfig">
     <!-- antd-vue 4 静态 Modal/$confirm/$success/message 需要 App 上下文，否则可能只出遮罩 -->
     <a-app>
+      <div
+        v-if="updateState && updateState.downloading"
+        class="update-progress-banner"
+      >
+        正在下载新版本：{{ Math.floor(updateState.progress || 0) }}%
+      </div>
       <div class="ds_layout">
       <a-layout>
         <a-layout-sider :style="{ background: theme === 'dark' ? '#1e1f22' : '#ffffff', overflowY: 'auto' }">
@@ -491,6 +484,11 @@ export default {
                 <a @click="openExternal('https://github.com/wangliang181230')">WangLiang</a>,
                 <a @click="openExternal('https://github.com/cute-omega')">CuteOmega</a>
                 <span class="ml5">{{ info.version }}</span>
+                <!-- 内核身份：只展示提交 SHA（内核 version 已废弃）；完整 SHA 放 tooltip 便于排障对照 -->
+                <span
+                  class="ml5"
+                  :title="info.kernel && info.kernel.shaFull ? '内核完整提交：' + info.kernel.shaFull : '未取到内核提交（可能是未经 prebuild 的构建）'"
+                >内核 ds-core@{{ info.kernel && info.kernel.sha ? info.kernel.sha : '未知' }}</span>
                 <span v-if="isPreRelease" class="pre-release-tag">非正式版</span>
               </div>
             </div>
@@ -511,6 +509,19 @@ export default {
   gap: 6px 16px;
 }
 
+.update-progress-banner {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2000;
+  padding: 6px 14px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.75);
+  color: #fff;
+  font-size: 13px;
+}
+
 .footer {
   text-align: center;
 }
@@ -526,7 +537,4 @@ export default {
   opacity: 0.75;
 }
 </style>
-
-
-
 

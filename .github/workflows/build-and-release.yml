@@ -13,9 +13,18 @@ on:
       - "**/.gitignore"
       - "**/LICENSE"
   workflow_dispatch:
+    inputs:
+      signing:
+        description: 'Sign Windows executables with SignPath（disabled = 发布未签名包）'
+        type: choice
+        options:
+          - enabled
+          - disabled
+        default: enabled
 
 permissions:
   contents: write
+  actions: read # SignPath 的 submit-signing-request action 需要用 GITHUB_TOKEN 读取 job 详情
 
 jobs:
   # job 1
@@ -25,6 +34,17 @@ jobs:
       ELECTRON_CACHE: ${{ github.workspace }}/.cache/electron
       ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.cache/electron-builder
       VUE_APP_PUBLISH_PROVIDER: generic
+      # SignPath 签名参数：三项标识在
+      #   仓库 Settings → Secrets and variables → Actions → Variables 里配置（普通变量，不是机密）
+      # 取值见 SignPath 界面「签名策略」详情页（该页有现成的代码片段）。
+      # API token 是凭据，放 Settings → Secrets（SIGNPATH_API_TOKEN）。
+      # 三项任一为空 = 跳过签名，发布照常进行（产出未签名安装包）。
+      SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORG_ID }}
+      SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+      SIGNPATH_POLICY_SLUG: ${{ vars.SIGNPATH_POLICY_SLUG }}
+      # 手动触发时可以选 disabled 跳过签名（SignPath 不可用/未配置时先发未签名包）；
+      # push / tag 触发没有该 input，保持默认签名行为。
+      SIGNING_ENABLED: ${{ github.event_name != 'workflow_dispatch' || inputs.signing != 'disabled' }}
     strategy:
       fail-fast: false
       matrix:
@@ -70,6 +90,8 @@ jobs:
       - name: "Print"
         run: |
           echo "version = ${{ steps.package-info.outputs.version }}";
+          echo "github.repository = ${{ github.repository }}";
+          echo "is_official_repo = ${{ github.repository == 'docmirror/dev-sidecar' }}";
           echo "github.ref_type = ${{ github.ref_type }}";
           echo "github.ref = ${{ github.ref }}";
           echo "github.ref_name = ${{ github.ref_name }}";
@@ -131,19 +153,15 @@ jobs:
           ls -lah;
 
           echo "======================================================================";
-          echo "pnpm install --node-linker hoisted (pnpm 12 不认 workspace yaml 的 nodeLinker，用 CLI 参数强制 hoisted 实体布局)";
+          echo "pnpm install --node-linker hoisted（workspace yaml 已设 nodeLinker: hoisted；这里显式传参，防止缓存恢复的 .modules.yaml 把旧布局钉死）";
           echo "--------------------";
           pnpm install --node-linker hoisted;
 
       - name: "test packages/core"
-        run: |
-          cd packages/core;
-          pnpm run test;
+        run: pnpm --filter @blue-frontier/dev-sidecar test
 
       - name: "test packages/mitmproxy"
-        run: |
-          cd packages/mitmproxy;
-          pnpm run test;
+        run: pnpm --filter @blue-frontier/mitmproxy test
 
       - name: "Cache Flatpak runtime (Linux)"
         if: ${{ matrix.os == 'ubuntu' }}
@@ -311,6 +329,58 @@ jobs:
           name: "DevSidecar-${{ steps.package-info.outputs.version }}-windows-arm64.exe"
           if-no-files-found: error
       # endregion Upload artifacts - Windows
+
+      # region SignPath signing (Windows 安装包；仅官方仓库运行，fork 没有 SIGNPATH_API_TOKEN)
+      - name: "Upload Windows exes bundle for SignPath"
+        id: signpath-bundle
+        if: ${{ matrix.os == 'windows' && github.repository == 'docmirror/dev-sidecar' && env.SIGNPATH_ORG_ID != '' && env.SIGNPATH_PROJECT_SLUG != '' && env.SIGNPATH_POLICY_SLUG != '' && env.SIGNING_ENABLED == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          path: |
+            packages/gui/dist_electron/DevSidecar-${{ steps.package-info.outputs.version }}-windows-x86_64.exe
+            packages/gui/dist_electron/DevSidecar-${{ steps.package-info.outputs.version }}-windows-ia32.exe
+            packages/gui/dist_electron/DevSidecar-${{ steps.package-info.outputs.version }}-windows-arm64.exe
+          name: "signpath-win-exes"
+          if-no-files-found: error
+
+      - name: "Submit signing request to SignPath"
+        if: ${{ matrix.os == 'windows' && github.repository == 'docmirror/dev-sidecar' && env.SIGNPATH_ORG_ID != '' && env.SIGNPATH_PROJECT_SLUG != '' && env.SIGNPATH_POLICY_SLUG != '' && env.SIGNING_ENABLED == 'true' }}
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ env.SIGNPATH_ORG_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ env.SIGNPATH_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.signpath-bundle.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed-win-exes
+
+      - name: "Re-upload signed DevSidecar-${{ steps.package-info.outputs.version }}-windows-x86_64.exe"
+        if: ${{ matrix.os == 'windows' && github.repository == 'docmirror/dev-sidecar' && env.SIGNPATH_ORG_ID != '' && env.SIGNPATH_PROJECT_SLUG != '' && env.SIGNPATH_POLICY_SLUG != '' && env.SIGNING_ENABLED == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          path: signed-win-exes/DevSidecar-${{ steps.package-info.outputs.version }}-windows-x86_64.exe
+          name: "DevSidecar-${{ steps.package-info.outputs.version }}-windows-x86_64.exe"
+          if-no-files-found: error
+          overwrite: true # 覆盖前面上传的未签名版本，使 job 2 发布的是签名后的安装包
+      - name: "Re-upload signed DevSidecar-${{ steps.package-info.outputs.version }}-windows-ia32.exe"
+        if: ${{ matrix.os == 'windows' && github.repository == 'docmirror/dev-sidecar' && env.SIGNPATH_ORG_ID != '' && env.SIGNPATH_PROJECT_SLUG != '' && env.SIGNPATH_POLICY_SLUG != '' && env.SIGNING_ENABLED == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          path: signed-win-exes/DevSidecar-${{ steps.package-info.outputs.version }}-windows-ia32.exe
+          name: "DevSidecar-${{ steps.package-info.outputs.version }}-windows-ia32.exe"
+          if-no-files-found: error
+          overwrite: true
+      - name: "Re-upload signed DevSidecar-${{ steps.package-info.outputs.version }}-windows-arm64.exe"
+        if: ${{ matrix.os == 'windows' && github.repository == 'docmirror/dev-sidecar' && env.SIGNPATH_ORG_ID != '' && env.SIGNPATH_PROJECT_SLUG != '' && env.SIGNPATH_POLICY_SLUG != '' && env.SIGNING_ENABLED == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          path: signed-win-exes/DevSidecar-${{ steps.package-info.outputs.version }}-windows-arm64.exe
+          name: "DevSidecar-${{ steps.package-info.outputs.version }}-windows-arm64.exe"
+          if-no-files-found: error
+          overwrite: true
+      # endregion SignPath signing
 
       # region Upload artifacts - Linux
       - name: "Upload DevSidecar-${{ steps.package-info.outputs.version }}-linux-x86_64.deb"
@@ -488,6 +558,20 @@ jobs:
           path: packages/gui/dist_electron/update-linux-x64-${{ steps.package-info.outputs.version }}.zip
           name: "update-linux-x64-${{ steps.package-info.outputs.version }}.zip"
           if-no-files-found: error
+      - name: "Upload update ZIP (Linux arm64)"
+        uses: actions/upload-artifact@v6
+        if: ${{ matrix.os == 'ubuntu' }}
+        with:
+          path: packages/gui/dist_electron/update-linux-arm64-${{ steps.package-info.outputs.version }}.zip
+          name: "update-linux-arm64-${{ steps.package-info.outputs.version }}.zip"
+          if-no-files-found: error
+      - name: "Upload update ZIP (Linux armv7l)"
+        uses: actions/upload-artifact@v6
+        if: ${{ matrix.os == 'ubuntu' }}
+        with:
+          path: packages/gui/dist_electron/update-linux-armv7l-${{ steps.package-info.outputs.version }}.zip
+          name: "update-linux-armv7l-${{ steps.package-info.outputs.version }}.zip"
+          if-no-files-found: error
       # endregion Upload update ZIPs
 
       # region Upload auto-update metadata files (latest*.yml + blockmaps + macOS zip target)
@@ -566,6 +650,8 @@ jobs:
   # job 2
   download-and-release:
     runs-on: ubuntu-latest
+    # 只在 tag 上发布：branches: release* 那条触发路径不应产出 release（与 CLI 的 build-cli.yml 对齐）
+    if: startsWith(github.ref, 'refs/tags/v')
     needs:
       - build-and-upload
     steps:
@@ -577,6 +663,21 @@ jobs:
         uses: luizfelipelaviola/get-package-info@v2
         with:
           path: ./packages/gui
+
+      # fork 仓库的 CI 不允许产出正式版：标题加 alpha 后缀，并在创建草稿后标记 prerelease，
+      # 这样既不会顶替官方 latest，也不会被正式版用户的更新检查选中。
+      - name: "Compute release identity (fork -> alpha)"
+        id: release-info
+        shell: bash
+        run: |
+          if [ "${{ github.repository }}" = "docmirror/dev-sidecar" ]; then
+            echo "title=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "is_fork=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "title=${{ github.ref_name }}-alpha.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+            echo "is_fork=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "repository=${{ github.repository }} is_fork=${{ github.repository != 'docmirror/dev-sidecar' }}"
 
       - name: 'Make "release" dir'
         run: mkdir release
@@ -708,6 +809,16 @@ jobs:
         with:
           name: "update-linux-x64-${{ steps.package-info.outputs.version }}.zip"
           path: release
+      - name: "Download update ZIP (Linux arm64)"
+        uses: actions/download-artifact@v7
+        with:
+          name: "update-linux-arm64-${{ steps.package-info.outputs.version }}.zip"
+          path: release
+      - name: "Download update ZIP (Linux armv7l)"
+        uses: actions/download-artifact@v7
+        with:
+          name: "update-linux-armv7l-${{ steps.package-info.outputs.version }}.zip"
+          path: release
       # endregion Download update ZIPs
 
       # region Download auto-update metadata files (latest*.yml + blockmaps + macOS zip target)
@@ -774,6 +885,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GHR_PATH: release/
-          GHR_TITLE: ${{ github.ref_name }}
+          GHR_TITLE: ${{ steps.release-info.outputs.title }}
           GHR_REPLACE: true
           GHR_DRAFT: true
+
+      - name: "Mark fork release as prerelease (alpha)"
+        if: steps.release-info.outputs.is_fork == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release edit "${{ github.ref_name }}" --repo "${{ github.repository }}" --prerelease
+          gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" --json isDraft,isPrerelease,name

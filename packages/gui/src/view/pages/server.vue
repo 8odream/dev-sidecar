@@ -523,7 +523,8 @@ export default defineComponent({
             <a-form-item label="绑定IP" :label-col="labelCol" :wrapper-col="wrapperCol">
               <a-input v-model:value="config.server.host" spellcheck="false" />
               <div class="form-help">
-                你可以设置为<code>0.0.0.0</code>，让其他电脑可以使用此代理服务
+                你可以设置为<code>0.0.0.0</code>，让其他电脑可以使用此代理服务。<br>
+                这里控制的是<b>代理端口</b>的监听地址（谁能连你的代理）；MITM 证书相关的本地内部服务始终只在 <code>127.0.0.1</code>，不受此项影响。
               </div>
             </a-form-item>
             <a-form-item label="代理端口" :label-col="labelCol" :wrapper-col="wrapperCol">

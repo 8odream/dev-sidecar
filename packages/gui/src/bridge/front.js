@@ -1,11 +1,12 @@
 // import api from './api/front'
 import autoStart from './auto-start/front'
+import diagnostics from './diagnostics/front'
 import error from './error/front'
+import feedback from './feedback/front'
 import fileSelector from './file-selector/front'
 import onClose from './on-close/front'
 import tongji from './tongji/front'
 import update from './update/front'
-import diagnostics from './diagnostics/front'
 
 const modules = {
   // api, // 核心接口模块
@@ -15,7 +16,8 @@ const modules = {
   update, // 自动更新
   autoStart,
   onClose,
-  diagnostics,
+  diagnostics, // 网页诊断
+  feedback, // 反馈：打包日志并打开 issue
 }
 export default {
   install (app, api, router) {

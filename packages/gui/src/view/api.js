@@ -33,8 +33,7 @@ export function apiInit (app) {
         ipcRenderer.removeListener(channel, callback)
       },
       invoke,
-      // Direct Electron IPC for feature-specific channels; `invoke` above
-      // dispatches through the backend API method registry.
+      // 直达 Electron 通道的调用，供不走后端 API 注册表的专用通道使用（如 diagnostics）
       invokeChannel (channel, message) {
         return ipcRenderer.invoke(channel, message)
       },

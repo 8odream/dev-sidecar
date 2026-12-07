@@ -6,14 +6,15 @@
  *   （同一改动提交前后工作区内容相同 -> 树相同 -> 指纹相同）。
  * - 刻意不含构建时间：构建时间只说明「哪个包后打」，不代表「代码更新」；
  *   要看代码先后请用 git（`git merge-base --is-ancestor <a> <b>`，分叉时不可比）。
- * - 前缀用 `dev`（semver 预发布段按字典序比较）：alpha < beta < dev < rc < 正式版。
+ * - 前缀用 `dev`（预发布段按 semver 比较：标签按字典序、数字段按数值）：alpha < beta < dev < rc < 正式版。
  *   于是本地包比任何 CI beta 都「新」（不会追着提示升级 beta），但低于正式版（会正确提示升级）。
  *
  * 指纹实现：用临时 index 把工作区（含未跟踪文件、遵守 .gitignore）写成一棵树
- * （与 `git stash` 内部同款做法），再连同各子模块的同类结果做一次 sha256 取 7 位。
+ * （与 `git stash` 内部同款做法），再连同**各子模块**的同类结果做一次 sha256 取 7 位。
  * 自己再哈希一层的两个原因：一是把子模块改动也算进来（dev-sidecar 的核心在 vendor/ds-core，
  * 只指纹超级项目会漏掉它）；二是与 git 的哈希格式无关 —— SHA-1 仓库与 SHA-256 仓库输出
- * 同样的 7 位十六进制，所以 Git 3.0 的 SHA-256 迁移不影响版本号格式。
+ * 同样的 7 位十六进制，所以 Git 3.0 的 SHA-256 迁移不影响版本号格式
+ * （迁移注意事项见 doc/git-sha256-migration.md）。
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'

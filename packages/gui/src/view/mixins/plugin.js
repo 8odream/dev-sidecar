@@ -16,15 +16,22 @@ export default {
       resetDefaultLoading: false,
       applyLoading: false,
       systemPlatform: '',
-      // 只读页面可开启；编辑页面保持关闭，避免覆盖未保存的内容。
+      /**
+       * 配置在页面打开期间被外部更新时（如远程配置重新下载后主进程广播 config.changed），
+       * 是否自动重新读取本页配置。只读页面（如帮助中心）可设为 true；
+       * 可编辑页面不要开启 —— 自动重载会把用户正在修改、尚未保存的内容冲掉。
+       */
       autoReloadConfigOnChange: false,
       configChangedHandler: null,
     }
   },
   created () {
     this.init()
+
     if (this.autoReloadConfigOnChange === true) {
-      this.configChangedHandler = () => this.refreshConfigOnChange()
+      this.configChangedHandler = () => {
+        this.refreshConfigOnChange()
+      }
       ipcRenderer.on('config.changed', this.configChangedHandler)
     }
   },
@@ -131,9 +138,14 @@ export default {
       const config = await this.$api.config.reload()
       this.setConfig(config)
     },
+    /**
+     * 配置在页面打开期间被外部更新后，刷新本页内容（见 data 里的 autoReloadConfigOnChange）。
+     *
+     * 注意：必须用 `config.get()` 读取，**不能**用 `reloadConfig()`——
+     * 主进程的 `config.reload()` 会再次广播 `config.changed`，与本监听形成无限回环。
+     */
     async refreshConfigOnChange () {
       try {
-        // 仅 get；reload 会再次广播 config.changed，造成循环。
         const config = await this.$api.config.get()
         if (config) {
           this.setConfig(config)
